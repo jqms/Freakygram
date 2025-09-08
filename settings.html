@@ -140,6 +140,16 @@
             font-size: 12px;
             user-select: none;
         }
+
+        .setting-child {
+            margin-left: 24px;
+            margin-top: 12px;
+            opacity: 0.8;
+        }
+        
+        .setting-child.hidden {
+            display: none;
+        }
     </style>
 </head>
 <body>
@@ -177,14 +187,45 @@
             <span class="slider"></span>
         </label>
     </div>
-
+    <div class="setting setting-child" id="reelCountSetting">
+        <div class="setting-content">
+            <div class="setting-title">Show Reel Count</div>
+            <div class="setting-description">Show the amount of reels you've watched in your Discord status</div>
+        </div>
+        <label class="switch">
+            <input type="checkbox" id="showReelCount">
+            <span class="slider"></span>
+        </label>
+    </div>
     <div class="setting">
         <div class="setting-content">
             <div class="setting-title">Enable Notifications</div>
-            <div class="setting-description">Receive desktop notifications for new messages and important updates</div>
+            <div class="setting-description">Receive desktop notifications for messages</div>
+        </div>
+        <label class="switch">
+            <input type="checkbox" id="messageNotifications">
+            <span class="slider"></span>
+        </label>
+    </div>
+
+    <div class="setting setting-child" id="allUpdatesSetting">
+        <div class="setting-content">
+            <div class="setting-title">Show All Updates</div>
+            <div class="setting-description">Also receive notifications for typing indicators, status changes, and other activity</div>
         </div>
         <label class="switch">
             <input type="checkbox" id="notifications">
+            <span class="slider"></span>
+        </label>
+    </div>
+
+    <div class="setting">
+        <div class="setting-content">
+            <div class="setting-title">Auto Scroll Reels</div>
+            <div class="setting-description">Automatically scroll through reels without manual input</div>
+        </div>
+        <label class="switch">
+            <input type="checkbox" id="autoScrollReels">
             <span class="slider"></span>
         </label>
     </div>
@@ -225,6 +266,24 @@
                     await window.electron.saveSettings(newSettings);
                 });
             });
+
+            const discordRPC = document.getElementById('discordRPC');
+            const reelCountSetting = document.getElementById('reelCountSetting');
+            const messageNotifications = document.getElementById('messageNotifications');
+            const allUpdatesSetting = document.getElementById('allUpdatesSetting');
+            
+            const updateReelCountVisibility = () => {
+                reelCountSetting.classList.toggle('hidden', !discordRPC.checked);
+            };
+            
+            const updateAllUpdatesVisibility = () => {
+                allUpdatesSetting.classList.toggle('hidden', !messageNotifications.checked);
+            };
+            
+            discordRPC.addEventListener('change', updateReelCountVisibility);
+            messageNotifications.addEventListener('change', updateAllUpdatesVisibility);
+            updateReelCountVisibility();
+            updateAllUpdatesVisibility();
         };
 
         init();

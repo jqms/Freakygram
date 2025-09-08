@@ -43,3 +43,5 @@ yarn-error.log*
 .vs/
 accounts.html
 asaa.json
+
+temp/

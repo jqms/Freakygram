@@ -12,7 +12,8 @@
     "productName": "Freakygram",
     "win": {
       "target": "nsis",
-      "icon": "./assets/icon.ico"
+      "icon": "./assets/icon.ico",
+      "requestedExecutionLevel": "asInvoker"
     },
     "nsis": {
       "oneClick": false,
@@ -39,12 +40,17 @@
     "electron-builder": "^25.1.8"
   },
   "dependencies": {
+    "all-downloader": "^1.0.2-alpha",
     "axios": "^1.7.9",
     "crypto": "^1.0.1",
     "discord-rpc": "^4.0.1",
     "electron-store": "^8.1.0",
-    "ig-downloader": "^1.1.4",
     "ps-node": "^0.1.6",
-    "ref-napi": "^3.0.3"
-  }
+    "ref-napi": "^3.0.3",
+    "sharp": "^0.32.6"
+  },
+  "description": "I didn't like having to open my browser to access Instagram. So here's an Electron-based desktop Instagram client complete with a few nifty features.",
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
 }

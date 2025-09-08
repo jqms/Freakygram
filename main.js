@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell, ipcMain, session, Tray, Menu, dialog, nativeImage, clipboard } = require("electron");
+const { app, BrowserWindow, shell, ipcMain, session, Tray, Menu, dialog, nativeImage, clipboard, Notification } = require("electron");
 const DiscordRPC = require('discord-rpc');
 const clientId = '1327795288290758768';
 let rpc = null;
@@ -10,8 +10,10 @@ const util = require('util');
 const fs = require('fs');
 const fetch = require('node-fetch');
 const pipeline = util.promisify(stream.pipeline);
-const IgDownloader = require("ig-downloader").IgDownloader;
+const allDownloader = require("all-downloader");
 const Updater = require('./updater');
+const sharp = require('sharp');
+const { cwd } = require("process");
 
 const gotTheLock = app.requestSingleInstanceLock();
 
@@ -37,10 +39,19 @@ if (!gotTheLock) {
         }
 
         if (settingsStore.get('discordRPC')) {
-            initDiscordRPC();
+            try {
+                await initDiscordRPC();
+            } catch (error) {
+                console.log('Failed to initialize Discord RPC on startup:', error.message);
+            }
         }
 
-        app.setName("Instagram Desktop");
+        app.setName("Freakygram");
+        if (process.platform === 'win32') {
+            app.setAppUserModelId('com.freakygram.desktop');
+            app.setPath('userData', path.join(app.getPath('appData'), 'Freakygram'));
+        }
+
         mainWindow = createWindow();
         createTray();
 
@@ -51,7 +62,6 @@ if (!gotTheLock) {
         console.error('Failed to initialize app:', error);
         app.quit();
     });
-
 
     const store = new Store({
         name: "config",
@@ -69,10 +79,13 @@ if (!gotTheLock) {
         defaults: {
             closeToTray: false,
             notifications: false,
+            messageNotifications: false,
             downloadPath: app.getPath('downloads'),
             discordRPC: false,
             autoUpdate: true,
-            alwaysOnTop: false
+            alwaysOnTop: false,
+            showReelCount: true,
+            autoScrollReels: false
         }
     });
 
@@ -88,8 +101,95 @@ if (!gotTheLock) {
         return accountStores.get(username);
     }
 
+    let lastScrollTime = 0;
+    const SCROLL_COOLDOWN = 1000;
+
+    async function handleReelAutoScroll(url) {
+        const autoScrollEnabled = settingsStore.get('autoScrollReels');
+        if (!autoScrollEnabled) return;
+
+        try {
+            let requestUrl = url.replace("reels", "p");
+
+            if (url.endsWith("/reels/")) {
+                console.log('[AutoScroll] Skipping main reels page');
+                return;
+            }
+
+            console.log('[AutoScroll] URL:', requestUrl);
+
+            let scrollDelay = 5000;
+
+            const cookies = await mainWindow.webContents.session.cookies.get({
+                url: 'https://www.instagram.com'
+            });    
+
+            const cookieHeader = cookies
+                .map(cookie => `${cookie.name}=${cookie.value}`)
+                .join('; ');
+
+            try {
+                const videoData = await allDownloader.parse(requestUrl, {
+                    headers: {
+                        'Cookie': cookieHeader,
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+                    }
+                });
+
+                if (!videoData) {
+                    console.log('[AutoScroll] No video data found, using default delay');
+                } else {
+                    console.log('[AutoScroll] Video duration:', videoData.video_duration);
+                    scrollDelay = (videoData.video_duration * 1000);
+                }
+            } catch (igError) {
+                if (igError.message.includes('401')) {
+                    console.log('[AutoScroll] Authentication required');
+                    return;
+                }
+                console.log('[AutoScroll] Failed to get video data, using default delay:', igError);
+            }
+
+            setTimeout(() => {
+                try {
+                    const now = Date.now();
+                    if (now - lastScrollTime < SCROLL_COOLDOWN) {
+                        console.log('[AutoScroll] Manual scroll detected, skipping');
+                        return;
+                    }
+
+                    const bounds = mainWindow.getBounds();
+                    const centerX = Math.floor(bounds.width / 2);
+                    const centerY = Math.floor(bounds.height / 2);
+
+                    mainWindow.webContents.sendInputEvent({
+                        type: 'mouseWheel', 
+                        deltaY: -200,
+                        x: centerX,
+                        y: centerY
+                    });
+
+                    reelUrlHistory = [];
+                    lastReelUrl = '';
+                    lastScrollTime = now;
+
+                } catch (e) {
+                    console.error('[AutoScroll] Scroll event failed:', e);
+                }
+            }, scrollDelay);
+
+        } catch (error) {
+            console.error('[AutoScroll] Error:', error);
+        }
+    }
+
     let currentActivity = 'browsing';
     let rpcStartTimestamp = Date.now();
+    let isRPCConnected = false;
+    let reelCount = 0;
+    let lastReelUrl = '';
+    const MAX_REEL_HISTORY = 10;
+    let reelUrlHistory = [];
 
     async function initDiscordRPC() {
         try {
@@ -103,18 +203,40 @@ if (!gotTheLock) {
             rpc = new DiscordRPC.Client({ transport: 'ipc' });
 
             rpc.on('ready', () => {
+                console.log('Discord RPC connected');
                 isRPCConnected = true;
                 updateRPCActivity(currentActivity);
             });
 
             rpc.on('disconnected', () => {
+                console.log('Discord RPC disconnected');
                 isRPCConnected = false;
                 rpc = null;
             });
 
-            await rpc.login({ clientId }).catch(console.error);
+            const connectionTimeout = setTimeout(() => {
+                console.log('Discord RPC connection timed out');
+                if (rpc) {
+                    rpc.destroy().catch(() => {});
+                    rpc = null;
+                }
+                isRPCConnected = false;
+            }, 5000);
+
+            await rpc.login({ clientId }).then(() => {
+                clearTimeout(connectionTimeout);
+            }).catch((error) => {
+                clearTimeout(connectionTimeout);
+                if (error.message.includes('ENOENT') || error.message.includes('Could not connect')) {
+                    console.log('Discord is not running, RPC disabled');
+                } else {
+                    console.error('Discord RPC connection failed:', error.message);
+                }
+                isRPCConnected = false;
+                rpc = null;
+            });
         } catch (error) {
-            console.error('Discord RPC Error:', error);
+            console.log('Discord RPC initialization failed:', error.message);
             isRPCConnected = false;
             rpc = null;
         }
@@ -125,9 +247,11 @@ if (!gotTheLock) {
 
         try {
             isRPCConnected = false;
-            await rpc.destroy().catch(() => { });
+            await rpc.destroy().catch((error) => {
+                console.log('Error during RPC cleanup:', error.message);
+            });
         } catch (error) {
-            console.error('Error destroying RPC:', error);
+            console.log('Error destroying RPC:', error.message);
         } finally {
             rpc = null;
         }
@@ -135,38 +259,51 @@ if (!gotTheLock) {
 
     function updateRPCActivity(activity) {
         if (!rpc || !isRPCConnected) return;
-        currentActivity = activity;
-        const activities = {
-            browsing: {
-                details: 'Browsing Feed',
-                largeImageKey: "instagram",
-                smallImageKey: 'feed',
-            },
-            reels: {
-                details: 'Watching Reels',
-                largeImageKey: "instagram",
-                smallImageKey: 'reels',
-                smallImageText: 'Reels'
-            },
-            messages: {
-                details: 'Reading Messages',
-                largeImageKey: "instagram",
-                smallImageKey: 'messages',
-                smallImageText: 'Messages'
-            }
-        };
 
-        rpc.setActivity({
-            ...activities[activity],
-            startTimestamp: rpcStartTimestamp,
-            largeImageKey: 'instagram',
-            largeImageText: 'Freakygram',
-            buttons: [
-                { label: 'Download App', url: 'https://github.com/jqms/Freakygram/releases' }
-            ]
-        });
+        try {
+            currentActivity = activity;
+            const showReelCount = settingsStore.get('showReelCount');
+
+            const activities = {
+                browsing: {
+                    details: 'Browsing Feed',
+                    largeImageKey: "instagram",
+                    smallImageKey: 'feed',
+                },
+                reels: {
+                    details: 'Watching Reels',
+                    state: showReelCount ? `I have watched ${reelCount/2} reel` + (reelCount/2 !== 1 ? 's' : '') : undefined, // /2 because for some reason it doubles
+                    largeImageKey: "instagram",
+                    smallImageKey: 'reels',
+                    smallImageText: 'Reels'
+                },
+                messages: {
+                    details: 'Reading Messages',
+                    largeImageKey: "instagram",
+                    smallImageKey: 'messages',
+                    smallImageText: 'Messages'
+                }
+            };
+
+            rpc.setActivity({
+                ...activities[activity],
+                startTimestamp: rpcStartTimestamp,
+                largeImageKey: 'instagram',
+                largeImageText: 'Freakygram',
+                buttons: [
+                    { label: 'Download App', url: 'https://github.com/jqms/Freakygram/releases' }
+                ]
+            }).catch((error) => {
+                console.log('Failed to update Discord RPC activity:', error.message);
+                isRPCConnected = false;
+                rpc = null;
+            });
+        } catch (error) {
+            console.log('Discord RPC update error:', error.message);
+            isRPCConnected = false;
+            rpc = null;
+        }
     }
-
 
     let mainWindow;
     let accountWindow;
@@ -180,7 +317,8 @@ if (!gotTheLock) {
 
     const fetchInstagramVideo = async (url) => {
         try {
-            const data = await IgDownloader(url);
+            console.log(url)
+            const data = await allDownloader.parse(url);
             return data;
         } catch (error) {
             console.error("Failed to fetch video:", error);
@@ -191,6 +329,7 @@ if (!gotTheLock) {
     async function download(url) {
         try {
             const videoData = await fetchInstagramVideo(url.replace("reels", "p"));
+            console.log('Video data:', videoData);
             let filename = videoData.shortcode + '.mp4';
 
             const { canceled, filePath } = await dialog.showSaveDialog({
@@ -238,6 +377,21 @@ if (!gotTheLock) {
     app.on('before-quit', () => {
         isQuitting = true;
         destroyRPC();
+
+        try {
+            const tempDir = path.join(__dirname, 'temp');
+            if (fs.existsSync(tempDir)) {
+                const files = fs.readdirSync(tempDir);
+                files.forEach(file => {
+                    try {
+                        fs.unlinkSync(path.join(tempDir, file));
+                    } catch (e) {}
+                });
+                fs.rmdirSync(tempDir);
+            }
+        } catch (error) {
+            console.error('Error cleaning temp directory:', error);
+        }
     });
 
     function injectDownloadButton() {
@@ -246,14 +400,14 @@ if (!gotTheLock) {
             function addDownloadButtons() {
             if (!window.location.href.includes('reels')) return;
                 const shareBtns = document.querySelectorAll('[aria-label="Share"]');
-                
+
                 shareBtns.forEach(shareBtn => {
                     const container = shareBtn?.parentElement?.parentElement;
                     if (!container) return;
-                    
+
                     const existingBtn = container.parentElement.querySelector('[data-testid="download-button"]');
                     if (existingBtn) return;
-                    
+
                     const newDownloadBtn = document.createElement('div');
                     newDownloadBtn.setAttribute('data-testid', 'download-button');
                     newDownloadBtn.className = container.className;
@@ -265,16 +419,16 @@ if (!gotTheLock) {
                             </svg>
                         </div>
                     \`;
-                    
+
                     if (window.electron) {
                         const clickHandler = async (e) => {
                             e.preventDefault();
                             e.stopPropagation();
-                            
+
                             try {
                                 const reelArticle = container.closest('article');
                                 const reelLink = window.location.href;
-                                
+
                                 if (reelLink) {
                                     const videoUrl = reelLink;
                                     const result = await window.electron.downloadVideo(videoUrl);
@@ -285,7 +439,7 @@ if (!gotTheLock) {
                                 console.error('Download failed:', error);
                             }
                         };
-    
+
                         newDownloadBtn.querySelector('div').addEventListener('click', clickHandler);
                         container.parentElement.insertBefore(newDownloadBtn, container.nextSibling);
                     }
@@ -308,11 +462,235 @@ if (!gotTheLock) {
     `;
     }
 
+    function injectMessageNotificationHandler() {
+        return `
+        (function() {
+            if (window._messageNotificationHandlerInjected) {
+                return;
+            }
+            window._messageNotificationHandlerInjected = true;
+
+            const startupTime = Date.now();
+            const STARTUP_DELAY = 6000;
+
+            let lastKnownMessages = new Set();
+            let recentNotifications = new Map();
+
+            function extractMessageNotifications() {
+                const messageNotificationSelectors = [
+                    'div[class*="xdj266r"][class*="x14z9mp"][class*="xat24cr"][class*="x1lziwak"][style*="--height: 80px; --width: 350px"]',
+                    'div[style*="--height: 80px; --width: 350px"]',
+                    'div[class*="xdj266r"][class*="xat24cr"]:has(img[alt*="profile picture"]):has(span[style*="-webkit-line-clamp"])'
+                ];
+
+                const messageElements = new Set();
+
+                messageNotificationSelectors.forEach(selector => {
+                    try {
+                        const elements = document.querySelectorAll(selector);
+                        console.log('Message notification selector:', selector, '- found', elements.length, 'elements');
+
+                        elements.forEach(el => {
+                            const hasAvatar = el.querySelector('img[alt*="profile picture"], img[alt*="avatar"]');
+                            const hasMessageText = el.querySelector('span[style*="-webkit-line-clamp"]');
+                            const hasUsername = el.querySelector('span[class*="x1lliihq"][class*="x193iq5w"]');
+
+                            if (hasAvatar && hasMessageText && hasUsername) {
+                                const containerRect = el.getBoundingClientRect();
+                                const isNotificationSize = containerRect.width >= 300 && containerRect.height >= 70;
+
+                                if (isNotificationSize) {
+                                    messageElements.add(el);
+                                    console.log('Valid message notification found:', el);
+                                } else {
+                                    console.log('Element too small to be message notification:', containerRect);
+                                }
+                            } else {
+                                console.log('Element missing required components:', {
+                                    hasAvatar: !!hasAvatar,
+                                    hasMessageText: !!hasMessageText,
+                                    hasUsername: !!hasUsername
+                                });
+                            }
+                        });
+                    } catch (e) {
+                        console.log('Selector error:', selector, e);
+                    }
+                });
+
+                console.log('Valid message notification elements found:', messageElements.size);
+
+                const newMessages = [];
+
+                messageElements.forEach(element => {
+                    try {
+
+                        let username = null;
+                        const usernameSelectors = [
+                            'span.x1lliihq.x193iq5w.x6ikm8r.x10wlt62.xlyipyv.xuxw1ft',
+                            'span[class*="x1lliihq"][class*="x193iq5w"]',
+                            'span[class*="xlyipyv"][class*="xuxw1ft"]'
+                        ];
+
+                        for (const selector of usernameSelectors) {
+                            const usernameEl = element.querySelector(selector);
+                            if (usernameEl && usernameEl.textContent.trim()) {
+                                username = usernameEl.textContent.trim();
+                                break;
+                            }
+                        }
+
+                        let messageContent = null;
+                        const messageSelectors = [
+                            'span[style*="-webkit-box-orient: vertical"][style*="-webkit-line-clamp: 2"]',
+                            'span[class*="x1lliihq"][class*="x1plvlek"][style*="-webkit-line-clamp"]',
+                            'span[class*="xo1l8bm"][class*="x1roi4f4"]'
+                        ];
+
+                        for (const selector of messageSelectors) {
+                            const messageEl = element.querySelector(selector);
+                            if (messageEl && messageEl.textContent.trim()) {
+                                messageContent = messageEl.textContent.trim();
+                                break;
+                            }
+                        }
+
+                        let avatarUrl = null;
+                        const avatarSelectors = [
+                            'img[alt="Instagram avatar profile picture"]',
+                            'img[alt*="avatar"]',
+                            'img[alt*="profile picture"]',
+                            'img[class*="x15mokao"]'
+                        ];
+
+                        for (const selector of avatarSelectors) {
+                            const avatarImg = element.querySelector(selector);
+                            if (avatarImg && avatarImg.src) {
+                                avatarUrl = avatarImg.src;
+                                break;
+                            }
+                        }
+
+                        if (username && messageContent) {
+                            const messageId = \`\${username}:\${messageContent}\`;
+                            const notificationId = \`\${username}:\${messageContent}:\${Date.now()}\`;
+
+                            const now = Date.now();
+                            const recentThreshold = 30000; 
+
+                            for (const [id, timestamp] of recentNotifications.entries()) {
+                                if (now - timestamp > recentThreshold) {
+                                    recentNotifications.delete(id);
+                                }
+                            }
+
+                            let isDuplicate = false;
+                            for (const [id, timestamp] of recentNotifications.entries()) {
+                                if (id.startsWith(\`\${username}:\${messageContent}:\`)) {
+                                    isDuplicate = true;
+                                    break;
+                                }
+                            }
+
+                            if (!lastKnownMessages.has(messageId) && !isDuplicate) {
+                                lastKnownMessages.add(messageId);
+                                recentNotifications.set(notificationId, now);
+
+                                newMessages.push({
+                                    username,
+                                    content: messageContent,
+                                    avatarUrl,
+                                    timestamp: now
+                                });
+
+                                console.log('New message detected:', { username, messageContent, avatarUrl });
+                                console.log('Message tracking - lastKnown size:', lastKnownMessages.size, 'recent size:', recentNotifications.size);
+                            } else {
+                                console.log('Message filtered out - inLastKnown:', lastKnownMessages.has(messageId), 'isDuplicate:', isDuplicate);
+                            }
+                        }
+                    } catch (error) {
+                        console.error('Error extracting message notification:', error);
+                    }
+                });
+
+                return newMessages;
+            }
+
+            function checkForNewMessages() {
+                if (!window.electron) return;
+
+                const now = Date.now();
+                if (now - startupTime < STARTUP_DELAY) {
+                    console.log('Still in startup delay period, ignoring notifications for', Math.ceil((STARTUP_DELAY - (now - startupTime)) / 1000), 'more seconds');
+                    return;
+                }
+
+                console.log('Checking for new messages...');
+                const newMessages = extractMessageNotifications();
+                console.log('Found', newMessages.length, 'new messages');
+
+                newMessages.forEach(message => {
+
+                    window.electron.handleNewMessage(message);
+                });
+            }
+
+            setTimeout(() => {
+                console.log('Startup delay complete, message notifications now active');
+                checkForNewMessages();
+            }, STARTUP_DELAY + 2000); 
+
+            if (window._messageNotificationObserver) {
+                window._messageNotificationObserver.disconnect();
+            }
+
+            const observer = new MutationObserver((mutations) => {
+                let shouldCheck = false;
+
+                mutations.forEach(mutation => {
+                    if (mutation.addedNodes.length > 0) {
+                        Array.from(mutation.addedNodes).forEach(node => {
+                            if (node.nodeType === 1 && (
+                                node.classList?.contains('xdj266r') ||
+                                node.querySelector?.('div[class*="xdj266r"]') ||
+                                node.querySelector?.('img[alt*="avatar"]') ||
+                                node.querySelector?.('img[alt*="profile picture"]')
+                            )) {
+                                shouldCheck = true;
+                            }
+                        });
+                    }
+                });
+
+                if (shouldCheck) {
+                    setTimeout(checkForNewMessages, 500);
+                }
+            });
+
+            observer.observe(document.body, {
+                childList: true,
+                subtree: true
+            });
+
+            setInterval(checkForNewMessages, 5000);
+
+            window.testMessageDetection = () => {
+                const messages = extractMessageNotifications();
+                console.log('Detected messages:', messages);
+                return messages;
+            };
+
+            window._messageNotificationObserver = observer;
+        })();
+        `;
+    }
+
     function injectSettingsButton() {
         return `
     (function() {
         let menuObserver = null;
-        
+
         function setupMenuObserver() {
             if (menuObserver) {
                 menuObserver.disconnect();
@@ -339,7 +717,7 @@ if (!gotTheLock) {
     try {
         const menuList = document.querySelector('div[role="dialog"] .x1y1aw1k');
         if (!menuList) return false;
-        
+
         const existingBtn = menuList.querySelector('[data-testid="freakygram-settings"]');
         if (existingBtn) return false;
 
@@ -350,27 +728,35 @@ if (!gotTheLock) {
         if (!templateButton) return false;
 
         const settingsBtn = templateButton.cloneNode(true);
-        
+
         settingsBtn.className = templateButton.className;
         settingsBtn.setAttribute('data-testid', 'freakygram-settings');  
         settingsBtn.setAttribute('role', 'button');
         settingsBtn.setAttribute('tabindex', '0');
         settingsBtn.style.backgroundColor = 'rgb(var(--ig-banner-background))';
 
+        const xols6we = document.querySelectorAll('.xols6we');
+        xols6we.forEach(el => {
+            el.style.height = '1px';
+        });
+
         const hoverDiv = settingsBtn.querySelector('div[role="none"]');
         if (hoverDiv) {
             hoverDiv.className = templateButton.querySelector('div[role="none"]').className;
             hoverDiv.setAttribute('role', 'none');
             hoverDiv.setAttribute('data-visualcompletion', 'ignore');
-            
+
             const originalHoverStyles = window.getComputedStyle(templateButton.querySelector('div[role="none"]'));
             hoverDiv.style.cssText = originalHoverStyles.cssText;
             hoverDiv.style.backgroundColor = 'transparent';
 
             settingsBtn.addEventListener('mouseenter', () => {
-                hoverDiv.style.backgroundColor = 'rgba(var(--ig-highlight-background),0.1)';
+                hoverDiv.style.backgroundColor = 'rgba(var(--ig-hover-overlay))';
+                hoverDiv.style.opacity = '1';
+                hoverDiv.style.borderRadius = '8px';
+                hoverDiv.classList.remove('xg01cxk');
             });
-            
+
             settingsBtn.addEventListener('mouseleave', () => {
                 hoverDiv.style.backgroundColor = 'transparent';
             });
@@ -419,7 +805,7 @@ if (!gotTheLock) {
 
             const img = storyContainer.querySelector('img.xl1xv1r');
             const video = storyContainer.querySelector('video');
-            
+
             if (img) {
                 return {
                     type: 'image',
@@ -427,7 +813,7 @@ if (!gotTheLock) {
                     username: document.querySelector('a[role="link"]')?.textContent || 'story'
                 };
             }
-            
+
             if (video) {
                 return {
                     type: 'video',
@@ -435,7 +821,7 @@ if (!gotTheLock) {
                     username: document.querySelector('a[role="link"]')?.textContent || 'story'
                 };
             }
-            
+
             return null;
         })()
     `;
@@ -446,7 +832,7 @@ if (!gotTheLock) {
     (function() {
         try {
             let element = document.elementFromPoint(${x}, ${y});
-            
+
             let videoElement = element.closest('video');
             if (!videoElement) return null;
 
@@ -502,51 +888,15 @@ if (!gotTheLock) {
 
             mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
                 if (permission === 'notifications') {
-                    callback(settings.notifications);
+                    callback(settings.notifications || settings.messageNotifications);
                 } else {
                     callback(false);
                 }
             });
 
-
             mainWindow.webContents.on('context-menu', async (event, params) => {
                 const { x, y } = params;
-                //console.log('Context menu event:', { x, y, params });
-                //try {
-                //    const currentUrl = await mainWindow.webContents.executeJavaScript(`window.location.href`);
-                //    console.log('Current URL:', currentUrl);
-                //
-                //    const menu = Menu.buildFromTemplate([
-                //        {
-                //            label: 'Save Video',
-                //            icon: createSvgIcon(icons.video),
-                //            click: async () => {
-                //                try {
-                //                    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
-                //                        defaultPath: path.join(app.getPath('downloads'), `instagram_${Date.now()}.mp4`),
-                //                        filters: [{ name: 'Videos', extensions: ['mp4'] }]
-                //                    });
-                //
-                //                    if (!canceled && filePath) {
-                //                        const result = await download(currentUrl);
-                //                        if (result.success) {
-                //                            console.log('Video downloaded:', result.filePath);
-                //                        } else {
-                //                            throw new Error(result.error);
-                //                        }
-                //                    }
-                //                } catch (error) {
-                //                    console.error('Failed to save video:', error);
-                //                }
-                //            }
-                //        }
-                //    ]);
-                //
-                //    menu.popup();
-                //
-                //} catch (error) {
-                //    console.error('Context menu error:', error);
-                //}
+
                 function upperFirstLetter(string) {
                     return string.charAt(0).toUpperCase() + string.slice(1);
                 }
@@ -604,28 +954,6 @@ if (!gotTheLock) {
 
                         menu.popup();
                     }
-
-                    //const feedVideo = await mainWindow.webContents.executeJavaScript(getFeedVideo(params.x, params.y));
-                    //if (feedVideo && feedVideo.postId) {
-                    //    const menu = Menu.buildFromTemplate([
-                    //        {
-                    //            label: 'Save Video',
-                    //            icon: createSvgIcon(icons.download),
-                    //            click: async () => {
-                    //                const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
-                    //                    defaultPath: path.join(app.getPath('downloads'), 
-                    //                        `instagram_${feedVideo.username}_${Date.now()}.mp4`),
-                    //                    filters: [{ name: 'Videos', extensions: ['mp4'] }]
-                    //                });
-                    //
-                    //                if (!canceled && filePath) {
-                    //                    await download(`https://www.instagram.com/p/${feedVideo.postId}/`);
-                    //                }
-                    //            }
-                    //        }
-                    //    ]);
-                    //    menu.popup();
-                    //}
 
                     const imageUrl = await mainWindow.webContents.executeJavaScript(`
                     (function() {
@@ -724,6 +1052,11 @@ if (!gotTheLock) {
 
             mainWindow.webContents.on('did-finish-load', () => {
                 mainWindow.webContents.executeJavaScript(`
+                window.addEventListener('wheel', () => {
+                    if (window.electron && window.electron.onManualScroll) {
+                        window.electron.onManualScroll();
+                    }
+                }, { passive: true });
                 const oldNotification = window.Notification;
                 window.Notification = function(title, options) {
                     if (options.icon && !options.icon.startsWith('http')) {
@@ -787,9 +1120,6 @@ if (!gotTheLock) {
             ::-webkit-scrollbar-thumb:hover {
                 background: #363636;
             }
-            .xols6we {
-                height: 1px;
-            }
         `);
         });
 
@@ -832,25 +1162,48 @@ if (!gotTheLock) {
         mainWindow.webContents.on('did-finish-load', () => {
             mainWindow.webContents.executeJavaScript(injectDownloadButton());
             mainWindow.webContents.executeJavaScript(injectSettingsButton());
+            mainWindow.webContents.executeJavaScript(injectMessageNotificationHandler());
         });
 
         mainWindow.webContents.on('did-navigate-in-page', () => {
             const url = mainWindow.webContents.getURL();
             if (url.includes('/reels')) {
                 currentActivity = 'reels';
+                if (url !== lastReelUrl && !reelUrlHistory.includes(url)) {
+                    lastReelUrl = url;
+                    reelUrlHistory.push(url);
+                    if (reelUrlHistory.length > MAX_REEL_HISTORY) {
+                        reelUrlHistory.shift();
+                    }
+                    const showReelCount = settingsStore.get('showReelCount');
+                    if (showReelCount) {
+                        reelCount++;
+                        mainWindow.setTitle(`Freakygram - Reels (${reelCount})`);
+                    }
+                    handleReelAutoScroll(url);
+                }
             } else if (url.includes('/direct')) {
                 currentActivity = 'messages';
+                reelCount = 0;
+                lastReelUrl = '';
+                reelUrlHistory = [];
             } else {
                 currentActivity = 'browsing';
+                reelCount = 0;
+                lastReelUrl = '';
+                reelUrlHistory = [];
+                mainWindow.setTitle('Freakygram');
             }
             updateRPCActivity(currentActivity);
             mainWindow.webContents.executeJavaScript(injectDownloadButton());
             mainWindow.webContents.executeJavaScript(injectSettingsButton());
+            mainWindow.webContents.executeJavaScript(injectMessageNotificationHandler());
         });
 
         mainWindow.webContents.on('did-navigate', () => {
             mainWindow.webContents.executeJavaScript(injectDownloadButton());
             mainWindow.webContents.executeJavaScript(injectSettingsButton());
+            mainWindow.webContents.executeJavaScript(injectMessageNotificationHandler());
         });
 
         mainWindow.webContents.executeJavaScript(`
@@ -867,7 +1220,11 @@ if (!gotTheLock) {
             if (window._settingsButtonObserver) {
                 window._settingsButtonObserver.disconnect();
             }
+            if (window._messageNotificationObserver) {
+                window._messageNotificationObserver.disconnect();
+            }
             ${injectSettingsButton()}
+            ${injectMessageNotificationHandler()}
         });
     `);
 
@@ -933,15 +1290,25 @@ if (!gotTheLock) {
 
             mainWindow.setAlwaysOnTop(newSettings.alwaysOnTop);
 
-            if (newSettings.discordRPC) {
-                await initDiscordRPC();
-            } else {
-                await destroyRPC();
+            if (newSettings.discordRPC && !isRPCConnected) {
+                try {
+                    await initDiscordRPC();
+                } catch (error) {
+                    console.log('Failed to initialize Discord RPC from settings:', error.message);
+                }
+            } else if (!newSettings.discordRPC && isRPCConnected) {
+                try {
+                    await destroyRPC();
+                } catch (error) {
+                    console.log('Failed to destroy Discord RPC from settings:', error.message);
+                }
             }
+
+            showReelCount = newSettings.showReelCount;
 
             mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
                 if (permission === 'notifications') {
-                    callback(newSettings.notifications);
+                    callback(newSettings.notifications || newSettings.messageNotifications);
                 } else {
                     callback(false);
                 }
@@ -958,12 +1325,165 @@ if (!gotTheLock) {
         }).show();
     });
 
+    ipcMain.on('handle-new-message', async (event, messageData) => {
+        console.log('New message received:', messageData);
+
+        if (!mainWindow.isFocused() && settingsStore.get('messageNotifications')) {
+
+            const showAllUpdates = settingsStore.get('notifications');
+
+            if (!showAllUpdates) {
+
+                const messageContent = messageData.content;
+                const isTypingNotification = messageContent.toLowerCase().includes('typing') || 
+                                            messageContent.toLowerCase().includes('is typing');
+                const isStatusNotification = messageContent.toLowerCase().includes('online') || 
+                                            messageContent.toLowerCase().includes('offline') ||
+                                            messageContent.toLowerCase().includes('active now') ||
+                                            messageContent.toLowerCase().includes('active');
+                const isSystemNotification = messageContent.toLowerCase().includes('started a call') ||
+                                            messageContent.toLowerCase().includes('ended a call') ||
+                                            messageContent.toLowerCase().includes('joined') ||
+                                            messageContent.toLowerCase().includes('left') ||
+                                            messageContent.toLowerCase().includes('liked a message');
+
+                if (isTypingNotification || isStatusNotification || isSystemNotification) {
+                    console.log('Filtered out non-message notification (Show All Updates disabled):', messageContent);
+                    return;
+                }
+
+                if (messageContent.length < 2) {
+                    console.log('Filtered out very short message:', messageContent);
+                    return;
+                }
+            } else {
+                console.log('Show All Updates enabled - allowing all notification types');
+            }
+            let iconPath = path.join(__dirname, 'assets', 'icon.png');
+
+            if (messageData.avatarUrl) {
+                try {
+                    const tempDir = path.join(__dirname, 'temp');
+                    if (!fs.existsSync(tempDir)) {
+                        fs.mkdirSync(tempDir, { recursive: true });
+                    }
+
+                    const avatarPath = path.join(tempDir, `avatar_${messageData.username}_${Date.now()}.png`);
+
+                    const response = await fetch(messageData.avatarUrl, {
+                        headers: {
+                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                        }
+                    });
+
+                    if (response.ok) {
+                        const buffer = await response.buffer();
+
+                        await sharp(buffer)
+                            .resize(64, 64, { 
+                                fit: 'cover',
+                                position: 'center'
+                            })
+                            .png({
+                                quality: 90,
+                                compressionLevel: 6
+                            })
+                            .toFile(avatarPath);
+
+                        if (fs.existsSync(avatarPath) && fs.statSync(avatarPath).size > 0) {
+                            iconPath = avatarPath;
+                            console.log('Avatar processed successfully:', avatarPath);
+                        } else {
+                            console.log('Avatar file creation failed, using default icon');
+                        }
+
+                        try {
+                            const avatarFiles = fs.readdirSync(tempDir)
+                                .filter(file => file.startsWith('avatar_'))
+                                .map(file => ({ 
+                                    file, 
+                                    path: path.join(tempDir, file), 
+                                    time: fs.statSync(path.join(tempDir, file)).mtime 
+                                }))
+                                .sort((a, b) => b.time - a.time);
+
+                            if (avatarFiles.length > 10) {
+                                avatarFiles.slice(10).forEach(({ path: filePath }) => {
+                                    try { 
+                                        fs.unlinkSync(filePath); 
+                                    } catch (e) {
+                                        console.log('Failed to delete old avatar:', e.message);
+                                    }
+                                });
+                            }
+                        } catch (cleanupError) {
+                            console.log('Avatar cleanup error:', cleanupError.message);
+                        }
+                    } else {
+                        console.log('Failed to download avatar:', response.status, response.statusText);
+                    }
+                } catch (error) {
+                    console.error('Failed to process avatar:', error.message);
+                }
+            }
+
+            try {
+                const notification = new Notification({
+                    title: `New message from ${messageData.username}`,
+                    body: messageData.content,
+                    icon: iconPath,
+                    silent: false
+                });
+
+                notification.on('click', () => {
+                    if (mainWindow) {
+                        if (mainWindow.isMinimized()) {
+                            mainWindow.restore();
+                        }
+                        mainWindow.focus();
+                        mainWindow.show();
+                    }
+                });
+
+                notification.show();
+                console.log('Notification shown with icon:', iconPath);
+            } catch (notificationError) {
+                console.error('Failed to show notification:', notificationError.message);
+            }
+        }
+    });
+
+    ipcMain.handle('test-message-detection', async () => {
+        try {
+            if (!mainWindow || mainWindow.isDestroyed()) return [];
+
+            const messages = await mainWindow.webContents.executeJavaScript(`
+                if (typeof window.testMessageDetection === 'function') {
+                    window.testMessageDetection();
+                } else {
+                    [];
+                }
+            `);
+
+            return messages;
+        } catch (error) {
+            console.error('Failed to test message detection:', error);
+            return [];
+        }
+    });
+
+    ipcMain.on('manual-scroll', () => {
+        lastScrollTime = Date.now();
+        reelUrlHistory = [];
+        lastReelUrl = '';
+    });
+
     function createTray() {
         tray = new Tray(path.join(__dirname, 'assets/tray.png'));
 
         const contextMenu = Menu.buildFromTemplate([
             {
-                label: 'Open Instagram',
+                label: 'Open Freakygram',
                 click: () => mainWindow.show()
             },
             { type: 'separator' },
@@ -976,7 +1496,7 @@ if (!gotTheLock) {
             }
         ]);
 
-        tray.setToolTip('Instagram Desktop');
+        tray.setToolTip('Freakygram');
         tray.setContextMenu(contextMenu);
 
         tray.on('click', () => {

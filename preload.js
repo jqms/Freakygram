@@ -10,7 +10,10 @@ contextBridge.exposeInMainWorld('electron', {
     getSettings: () => ipcRenderer.invoke('get-settings'),
     saveSettings: (settings) => ipcRenderer.send('save-settings', settings),
     showSettings: () => ipcRenderer.send('show-settings'),
-    getVersion: () => ipcRenderer.invoke('get-version')
+    getVersion: () => ipcRenderer.invoke('get-version'),
+    onManualScroll: () => ipcRenderer.send('manual-scroll'),
+    handleNewMessage: (messageData) => ipcRenderer.send('handle-new-message', messageData),
+    testMessageDetection: () => ipcRenderer.invoke('test-message-detection')
 });
 
 contextBridge.exposeInMainWorld('accounts', {
